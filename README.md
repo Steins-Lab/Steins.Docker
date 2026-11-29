@@ -72,3 +72,14 @@ docker compose up -d
 docker compose restart bot
 docker compose down
 ```
+
+## 源码模块拆分后的构建
+
+新的构建请求由 Steins.Onebot 发出，`build.json` 同时记录 `source_repository`、
+`source_commit` 和 `core_commit`，Docker 使用确切的 Onebot / Core 提交。
+旧的仅含 `source_commit` 的请求继续通过原独立部署密钥读取历史单仓库源码。
+
+模块构建使用组织 `steins-lab-publisher` GitHub App 的只读安装令牌。设置
+`STEINS_APP_CLIENT_ID` Variable 或 Secret、`STEINS_APP_PRIVATE_KEY` Secret，并让该 App
+拥有 Steins.Onebot、Steins.Core 的 Contents 读取权限。源码和依赖均保持私有，
+镜像上下文继续只包含运行程序、示例配置和许可证。

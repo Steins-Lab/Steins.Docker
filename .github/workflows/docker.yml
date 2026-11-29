@@ -33,6 +33,11 @@ jobs:
           const fs = require('fs');
           const request = JSON.parse(fs.readFileSync('build.json', 'utf8'));
           if (!/^[0-9a-f]{40}$/.test(request.source_commit)) throw Error('Invalid source commit');
+          const repository = request.source_repository || 'Steins-Lab/Steins.Go';
+          if (!['Steins-Lab/Steins.Go', 'Steins-Lab/Steins.Onebot'].includes(repository)) throw Error('Invalid source repository');
+          const coreCommit = request.core_commit || '';
+          if (coreCommit && !/^[0-9a-f]{40}$/.test(coreCommit)) throw Error('Invalid Core commit');
+          if (repository === 'Steins-Lab/Steins.Onebot' && !coreCommit) throw Error('Modular builds require an exact Core commit');
           if (!/^(?:[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?|dev-[0-9a-f]{12})$/.test(request.version)) throw Error('Invalid version');
           const image = 'ghcr.io/' + process.env.GITHUB_REPOSITORY_OWNER.toLowerCase() + '/steins-onebot';
           const tags = [image + ':sha-' + request.source_commit.slice(0, 12)];
@@ -43,20 +48,55 @@ jobs:
           tags.push(image + ':latest');
           fs.appendFileSync(process.env.GITHUB_OUTPUT, [
             'source_commit=' + request.source_commit,
+            'source_repository=' + repository,
+            'core_commit=' + coreCommit,
             'version=' + request.version,
             'image=' + tags[0],
             'release_tag=' + (request.version.startsWith('dev-') ? 'edge' : 'v' + request.version),
             'tags<<IMAGE_TAGS', ...tags, 'IMAGE_TAGS', ''
           ].join('\n'));
           NODE
-      - name: Read private source with dedicated read-only key
+      - name: Read legacy source with dedicated read-only deployment key
+        if: steps.request.outputs.core_commit == ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: Steins-Lab/Steins.Go
+          repository: ${{ steps.request.outputs.source_repository }}
           ref: ${{ steps.request.outputs.source_commit }}
           ssh-key: ${{ secrets.SOURCE_READ_KEY }}
           persist-credentials: false
           path: source
+      - name: Read modular sources as steins-lab-publisher App
+        if: steps.request.outputs.core_commit != ''
+        id: source_app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        with:
+          client-id: ${{ vars.STEINS_APP_CLIENT_ID || secrets.STEINS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.STEINS_APP_PRIVATE_KEY }}
+          owner: Steins-Lab
+          repositories: Steins.Onebot, Steins.Core
+          permission-contents: read
+      - name: Checkout modular Onebot source
+        if: steps.request.outputs.core_commit != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ steps.request.outputs.source_repository }}
+          ref: ${{ steps.request.outputs.source_commit }}
+          token: ${{ steps.source_app.outputs.token }}
+          persist-credentials: false
+          path: source
+      - name: Checkout exact Core dependency
+        if: steps.request.outputs.core_commit != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Steins-Lab/Steins.Core
+          ref: ${{ steps.request.outputs.core_commit }}
+          token: ${{ steps.source_app.outputs.token }}
+          persist-credentials: false
+          path: source/.dependencies/Steins.Core
+      - name: Resolve modular dependency
+        if: steps.request.outputs.core_commit != ''
+        working-directory: source
+        run: go mod edit -replace github.com/Steins-Lab/Steins.Core=./.dependencies/Steins.Core
       - name: Build Ubuntu 20.04 toolchain image
         working-directory: source
         run: |
@@ -73,9 +113,14 @@ jobs:
             steins-linux-builder bash -euc '
             test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31"
             ./scripts/build-audio-native.sh
-            go run ./tools/check-architecture
-            go test -race ./cmd/... ./internal/... ./tools/...
-            go vet ./cmd/... ./internal/... ./tools/...
+            if [[ -d .dependencies/Steins.Core ]]; then
+              (cd .dependencies/Steins.Core && go run ./tools/check-architecture)
+            else
+              go run ./tools/check-architecture
+            fi
+            go test -race ./...
+            if [[ -x scripts/test-core-integration.sh ]]; then ./scripts/test-core-integration.sh; fi
+            go vet ./...
             ./scripts/build-linux-x64.sh
             go run ./tools/offline-smoke
             go run ./tools/protocol-smoke
@@ -85,7 +130,12 @@ jobs:
           mkdir -p dist/licenses
           cp source/artifacts/linux-x64/Steins-Onebot source/NOTICE.md source/config.example.yml dist/
           # Deployment archives contain runtime files only; collect notices from source.
-          cp source/third_party/*.LICENSE source/internal/platform/audio/native/*.LICENSE dist/licenses/
+          cp source/third_party/*.LICENSE dist/licenses/
+          if [[ -d source/.dependencies/Steins.Core ]]; then
+            cp source/.dependencies/Steins.Core/pkg/platform/audio/native/*.LICENSE dist/licenses/
+          else
+            cp source/internal/platform/audio/native/*.LICENSE dist/licenses/
+          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
